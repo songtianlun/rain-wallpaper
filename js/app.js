@@ -47,12 +47,15 @@
 
   // ---------- UI 构建 ----------
   const box = $('sliders');
+  const GROUP_TAB = { '雨滴': 'drops', '玻璃': 'glass', '色调': 'tone' };
+  let groupEl = box;
   SLIDERS.forEach((s) => {
     if (s.group) {
-      const h = document.createElement('h2');
-      h.className = 'group-title';
-      h.textContent = s.group;
-      box.appendChild(h);
+      groupEl = document.createElement('div');
+      groupEl.className = 'slider-group';
+      groupEl.dataset.tab = GROUP_TAB[s.group];
+      groupEl.innerHTML = `<h2>${s.group}</h2>`;
+      box.appendChild(groupEl);
       return;
     }
     const row = document.createElement('div');
@@ -68,7 +71,7 @@
       } else scheduleFast();
     });
     inputs[s.k] = { inp, out };
-    box.appendChild(row);
+    groupEl.appendChild(row);
   });
 
   function setParam(k, v) {
@@ -96,7 +99,31 @@
     })
   );
 
+  // ---------- 移动端 ----------
+  const isMobile = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 900;
+  document.querySelectorAll('#tabs [data-go]').forEach((b) =>
+    b.addEventListener('click', () => {
+      $('panel').dataset.active = b.dataset.go;
+      document.querySelectorAll('#tabs [data-go]').forEach((x) => x.classList.toggle('on', x === b));
+      document.querySelector('.panel-body').scrollTop = 0;
+    })
+  );
+
+  // 「本机屏幕」尺寸：手机上默认选中，直接生成适配本机的壁纸
+  (function addScreenSize() {
+    const dpr = window.devicePixelRatio || 1;
+    let w = Math.round(screen.width * dpr), h = Math.round(screen.height * dpr);
+    if (isMobile && w > h) [w, h] = [h, w];
+    if (w < 320 || h < 320) return;
+    const opt = document.createElement('option');
+    opt.value = `${w}x${h}`;
+    opt.textContent = `本机屏幕 ${w}×${h}`;
+    $('outSize').insertBefore(opt, $('outSize').options[1]);
+    if (isMobile) $('outSize').value = opt.value;
+  })();
+
   $('seed').addEventListener('change', () => { state.seed = (+$('seed').value) >>> 0; schedule(); });
+  $('diceFloat').addEventListener('click', () => $('dice').click());
   $('dice').addEventListener('click', () => {
     state.seed = (Math.random() * 1e9) >>> 0;
     $('seed').value = state.seed;
@@ -124,6 +151,7 @@
     $('dropText').textContent = `${label}  (${img.naturalWidth}×${img.naturalHeight})`;
     $('empty').style.display = 'none';
     $('preview').style.display = 'block';
+    document.body.classList.add('has-img');
     $('credit').innerHTML = credit || '';
     ['exportBtn', 'exportJpg', 'exportMask'].forEach((id) => ($(id).disabled = false));
     schedule(0);
@@ -157,7 +185,7 @@
     const img = new Image();
     img.onload = () => {
       if (!canReadPixels(img)) {
-        status('示例图需要通过本地服务器打开：在项目目录运行 ./start.sh（或 python3 -m http.server），再访问 http://localhost:8080');
+        status('示例图需要通过本地服务器打开：在项目目录运行 ./start.sh（或 python3 -m http.server），再访问 http://localhost:8080', true);
         return;
       }
       document.querySelectorAll('.gallery button').forEach((x) => x.classList.toggle('on', x === el));
@@ -168,7 +196,7 @@
       useImage(img, s.name,
         `${esc(s.name)} · 摄影 ${esc(s.author)} · <a href="${esc(s.source)}" target="_blank" rel="noopener">${esc(s.license)}</a>`);
     };
-    img.onerror = () => status('示例图加载失败：' + s.file);
+    img.onerror = () => status('示例图加载失败：' + s.file, true);
     img.src = s.file;
   }
 
@@ -259,11 +287,15 @@
   function previewSize() {
     const [W, H] = outputSize();
     const dpr = window.devicePixelRatio || 1;
-    const st = $('stage');
-    const cw = Math.max(50, st.clientWidth - 48), ch = Math.max(50, st.clientHeight - 48);
+    const st = $('stage'), cs = getComputedStyle(st);
+    const cw = Math.max(50, st.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    const ch = Math.max(50, st.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
     const k = Math.min(cw / W, ch / H, 1 / dpr);
     const cssW = W * k, cssH = H * k;
-    return { W, H, cssW, cssH, w: Math.max(1, Math.round(cssW * dpr)), h: Math.max(1, Math.round(cssH * dpr)) };
+    // 手机 GPU/内存有限：预览像素上限 ~2.5MP（桌面 ~9MP，足够 4K 屏原生显示）
+    const cap = isMobile ? 2.5e6 : 9e6;
+    const r = Math.min(dpr, Math.sqrt(cap / (cssW * cssH)));
+    return { W, H, cssW, cssH, w: Math.max(1, Math.round(cssW * r)), h: Math.max(1, Math.round(cssH * r)) };
   }
 
   let mapTimer = 0, frame = 0, lastMap = null;
@@ -294,19 +326,81 @@
       status(`预览 ${ps.w}×${ps.h}（屏幕原生像素），导出 ${ps.W}×${ps.H} · ${Math.round(performance.now() - t0)}ms`);
     } catch (err) {
       console.error(err);
-      status('渲染出错：' + err.message);
+      status('渲染出错：' + err.message, true);
     }
   }
   window.addEventListener('resize', () => schedule(150));
 
-  function status(t) { $('status').textContent = t; }
+  // 拖动预览图调整裁切位置（鼠标 / 触摸通用）
+  (function cropDrag() {
+    const cv = $('preview');
+    let drag = null;
+    cv.addEventListener('pointerdown', (e) => {
+      if (!state.img) return;
+      try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+      cv.classList.add('dragging');
+      drag = { x: e.clientX, y: e.clientY, cx: +$('cropX').value, cy: +$('cropY').value };
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const [W, H] = outputSize();
+      const iw = state.img.naturalWidth, ih = state.img.naturalHeight;
+      const k = Math.max(W / iw, H / ih);
+      const css = cv.getBoundingClientRect().width / W;      // 输出像素 → 屏幕像素
+      const exX = (iw * k - W) * css, exY = (ih * k - H) * css; // 可平移的范围（屏幕像素）
+      const cl = (v) => Math.min(1, Math.max(0, v));
+      if (exX > 1) $('cropX').value = cl(drag.cx - (e.clientX - drag.x) / exX);
+      if (exY > 1) $('cropY').value = cl(drag.cy - (e.clientY - drag.y) / exY);
+      scheduleFast();
+    });
+    const end = () => { drag = null; cv.classList.remove('dragging'); };
+    cv.addEventListener('pointerup', end);
+    cv.addEventListener('pointercancel', end);
+  })();
+
+  let toastTimer = 0;
+  function status(t, important) {
+    $('status').textContent = t;
+    if (!isMobile || !important) return;
+    let el = $('toast');
+    if (!el) { el = document.createElement('div'); el.id = 'toast'; el.className = 'toast'; $('stage').appendChild(el); }
+    el.textContent = t;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 3500);
+  }
 
   // ---------- 导出 ----------
+  let sheetUrl = null;
+  function showSheet(blob, name) {
+    if (sheetUrl) URL.revokeObjectURL(sheetUrl);
+    sheetUrl = URL.createObjectURL(blob);
+    $('sheetImg').src = sheetUrl;
+    $('sheetDl').href = sheetUrl;
+    $('sheetDl').download = name;
+    const file = new File([blob], name, { type: blob.type });
+    const canShare = navigator.canShare && navigator.canShare({ files: [file] });
+    $('shareBtn').hidden = !canShare;
+    $('shareBtn').onclick = () => navigator.share({ files: [file] }).catch(() => {});
+    $('sheet').hidden = false;
+  }
+  $('sheetClose').addEventListener('click', () => { $('sheet').hidden = true; });
+  $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sheet').hidden = true; });
+
   function download(canvas, type, ext, quality, done) {
     canvas.toBlob((blob) => {
+      if (!blob) { status('导出失败：图片过大，请换小一点的输出尺寸', true); if (done) done(); return; }
+      const name = `rain-wallpaper-${state.seed}.${ext}`;
+      if (isMobile) {
+        // 手机上 <a download> 体验差：弹出结果页，可长按存相册或走系统分享
+        showSheet(blob, name);
+        status(`已生成 ${canvas.width}×${canvas.height}`);
+        if (done) done();
+        return;
+      }
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `rain-wallpaper-${state.seed}.${ext}`;
+      a.download = name;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       status(`已导出 ${canvas.width}×${canvas.height}`);
@@ -325,14 +419,14 @@
   }
 
   function exportFull(type, ext, q) {
-    status('正在生成全尺寸壁纸，请稍候…');
+    status('正在生成全尺寸壁纸，请稍候…', true);
     setTimeout(() => {
       try {
         const { canvas, renderer: r } = renderFull();
         download(canvas, type, ext, q, () => r.dispose());
       } catch (err) {
         console.error(err);
-        status('导出失败：' + err.message);
+        status('导出失败：' + err.message, true);
       }
     }, 30);
   }
