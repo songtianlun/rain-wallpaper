@@ -1,18 +1,17 @@
 (function () {
   'use strict';
-  const RG = window.RainGlass;
   const $ = (id) => document.getElementById(id);
 
   // ---------- 参数定义 ----------
   const SLIDERS = [
     { group: '雨滴' },
     { k: 'density', label: '密度', min: 0.1, max: 2.5, step: 0.05, v: 1, drop: true },
-    { k: 'size', label: '大小', min: 0.4, max: 2.2, step: 0.05, v: 1, drop: true },
+    { k: 'size', label: '大小', min: 0.4, max: 2.5, step: 0.05, v: 1, drop: true },
     { k: 'sizeVar', label: '大小层次', min: 0, max: 1, step: 0.05, v: 0.45, drop: true },
     { k: 'cluster', label: '聚散', min: 0, max: 1, step: 0.05, v: 0.6, drop: true },
-    { k: 'trails', label: '水痕数量', min: 0, max: 40, step: 1, v: 6, drop: true },
+    { k: 'trails', label: '水痕数量', min: 0, max: 60, step: 1, v: 8, drop: true },
     { group: '玻璃' },
-    { k: 'blur', label: '背景虚化', min: 0, max: 30, step: 0.5, v: 4 },
+    { k: 'blur', label: '背景虚化', min: 0, max: 30, step: 0.5, v: 5 },
     { k: 'fog', label: '雾气', min: 0, max: 1, step: 0.05, v: 0.2 },
     { k: 'refraction', label: '折射', min: 0.5, max: 8, step: 0.1, v: 4 },
     { k: 'clarity', label: '通透度', min: 0, max: 1, step: 0.05, v: 0.7 },
@@ -28,10 +27,10 @@
   ];
 
   const PRESETS = {
-    drizzle: { density: 1.6, size: 0.65, sizeVar: 0.15, cluster: 0.45, trails: 2 },
-    shower: { density: 1, size: 1, sizeVar: 0.45, cluster: 0.6, trails: 6 },
-    storm: { density: 2.1, size: 1.15, sizeVar: 0.8, cluster: 0.35, trails: 22 },
-    sparse: { density: 0.35, size: 1.25, sizeVar: 0.7, cluster: 0.85, trails: 3 },
+    drizzle: { density: 1.5, size: 0.75, sizeVar: 0.2, cluster: 0.45, trails: 3 },
+    shower: { density: 1, size: 1, sizeVar: 0.45, cluster: 0.6, trails: 8 },
+    storm: { density: 1.8, size: 1.2, sizeVar: 0.75, cluster: 0.35, trails: 28 },
+    sparse: { density: 0.45, size: 1.15, sizeVar: 0.6, cluster: 0.85, trails: 4 },
   };
 
   const params = {};
@@ -63,8 +62,10 @@
     inp.addEventListener('input', () => {
       params[s.k] = +inp.value;
       out.textContent = inp.value;
-      if (s.drop) document.querySelectorAll('[data-preset]').forEach((b) => b.classList.remove('on'));
-      schedule();
+      if (s.drop) {
+        document.querySelectorAll('[data-preset]').forEach((b) => b.classList.remove('on'));
+        schedule();
+      } else scheduleFast();
     });
     inputs[s.k] = { inp, out };
     box.appendChild(row);
@@ -101,7 +102,8 @@
     $('seed').value = state.seed;
     schedule();
   });
-  ['outSize', 'cropX', 'cropY'].forEach((id) => $(id).addEventListener('input', schedule));
+  $('outSize').addEventListener('input', () => schedule(0));
+  ['cropX', 'cropY'].forEach((id) => $(id).addEventListener('input', () => scheduleFast()));
 
   // ---------- 图片加载 ----------
   function loadImage(file) {
@@ -117,6 +119,8 @@
   function useImage(img, label, credit) {
     state.img = img;
     state.cache = {};
+    lastMap = null;
+    if (renderer) renderer.setImage(img);
     $('dropText').textContent = `${label}  (${img.naturalWidth}×${img.naturalHeight})`;
     $('empty').style.display = 'none';
     $('preview').style.display = 'block';
@@ -193,7 +197,16 @@
   ['dragleave', 'drop'].forEach((t) => document.addEventListener(t, (e) => { e.preventDefault(); dz.classList.remove('over'); }));
   document.addEventListener('drop', (e) => setMainImage(e.dataTransfer.files[0]));
 
-  // ---------- 渲染管线（分阶段缓存，拖动滑块时只重算受影响的阶段） ----------
+  // ---------- 渲染管线 ----------
+  // 雨滴列表与分辨率无关（短边=1）；预览按屏幕真实像素（含 DPR）栅格化，GPU 合成
+  let renderer = null;
+  try {
+    renderer = new RainRenderer($('preview'));
+  } catch (err) {
+    console.error(err);
+    $('empty').textContent = '当前浏览器不支持 WebGL2，无法渲染（请使用新版 Chrome / Edge / Safari / Firefox）';
+  }
+
   function outputSize() {
     const v = $('outSize').value;
     const img = state.img;
@@ -204,7 +217,7 @@
     return v.split('x').map(Number);
   }
 
-  function drawCover(img, w, h, fx, fy) {
+  function drawCoverPixels(img, w, h, fx, fy) {
     const c = document.createElement('canvas');
     c.width = w; c.height = h;
     const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -224,72 +237,72 @@
     return val;
   }
 
-  // scale: 预览时缩小；所有效果参数都相对于画面短边，所以预览与导出一致
-  function build(maxDim, useCache) {
-    let [W, H] = outputSize();
-    const k = maxDim ? Math.min(1, maxDim / Math.max(W, H)) : 1;
-    const w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k));
-    const S = Math.min(w, h);
-    const cx = +$('cropX').value, cy = +$('cropY').value;
+  function dropParams() {
+    return { seed: state.seed, density: params.density, size: params.size, sizeVar: params.sizeVar, cluster: params.cluster, trails: params.trails };
+  }
+
+  // 生成 w×h 的雨滴图（useCache=false 用于导出）
+  function buildMap(W, H, w, h, useCache) {
     const run = useCache ? cached : (_n, _k, fn) => fn();
-
-    const srcKey = [w, h, cx, cy].join('|');
-    const sharp = run('sharp', srcKey, () => RG.rgbaToRgbF(drawCover(state.img, w, h, cx, cy)));
-    const blurKey = srcKey + '|' + params.blur;
-    const blurred = run('blur', blurKey, () =>
-      RG.blurFloat(new Float32Array(sharp), w, h, 3, (params.blur * S) / 1000, 3)
-    );
-
-    let map;
     if (state.source === 'mask' && state.maskImg) {
-      const mk = [w, h, state.maskId, params.size].join('|');
-      map = run('drops', 'm|' + mk, () =>
-        RG.dropsFromMask(drawCover(state.maskImg, w, h, 0.5, 0.5), w, h, { size: params.size })
-      );
-    } else {
-      const dp = { seed: state.seed, density: params.density, size: params.size, sizeVar: params.sizeVar, cluster: params.cluster, trails: params.trails };
-      const dk = [w, h, dp.seed, dp.density, dp.size, dp.sizeVar, dp.cluster, dp.trails].join('|');
-      map = run('drops', 'p|' + dk, () => RG.generateDrops(w, h, dp));
+      return run('map', ['m', w, h, state.maskId, params.size].join('|'), () =>
+        RainDrops.maskToMap(drawCoverPixels(state.maskImg, w, h, 0.5, 0.5), w, h, params.size));
     }
-    return { w, h, sharp, blurred, map };
+    const S = Math.min(W, H);
+    const dp = dropParams();
+    const lk = [W / S, H / S, dp.seed, dp.density, dp.size, dp.sizeVar, dp.cluster, dp.trails].join('|');
+    const list = run('list', lk, () => RainDrops.generateDrops(W / S, H / S, dp));
+    return run('map', ['p', w, h, lk].join('|'), () => RainDrops.rasterize(list, w, h));
   }
 
-  function renderTo(canvas, maxDim, useCache) {
-    const { w, h, sharp, blurred, map } = build(maxDim, useCache);
-    const px = RG.compose(sharp, blurred, map, params);
-    canvas.width = w; canvas.height = h;
-    canvas.getContext('2d').putImageData(new ImageData(px, w, h), 0, 0);
-    return map;
+  // 预览尺寸：按舞台大小 × devicePixelRatio，4K 屏上接近原生分辨率
+  function previewSize() {
+    const [W, H] = outputSize();
+    const dpr = window.devicePixelRatio || 1;
+    const st = $('stage');
+    const cw = Math.max(50, st.clientWidth - 48), ch = Math.max(50, st.clientHeight - 48);
+    const k = Math.min(cw / W, ch / H, 1 / dpr);
+    const cssW = W * k, cssH = H * k;
+    return { W, H, cssW, cssH, w: Math.max(1, Math.round(cssW * dpr)), h: Math.max(1, Math.round(cssH * dpr)) };
   }
 
-  let timer = 0;
+  let mapTimer = 0, frame = 0, lastMap = null;
+  // 改雨滴参数/尺寸 → 重新栅格化（稍作防抖）；改玻璃/色调 → 仅 GPU 重绘（逐帧）
   function schedule(delay) {
-    if (!state.img) return;
-    clearTimeout(timer);
-    timer = setTimeout(renderPreview, delay == null ? 60 : delay);
+    if (!state.img || !renderer) return;
+    clearTimeout(mapTimer);
+    mapTimer = setTimeout(renderPreview, delay == null ? 80 : delay);
+  }
+  function scheduleFast() {
+    if (!state.img || !renderer || !lastMap) return schedule();
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      renderer.render(params, +$('cropX').value, +$('cropY').value);
+    });
   }
 
   function renderPreview() {
     const t0 = performance.now();
-    document.body.classList.add('busy');
-    requestAnimationFrame(() => {
-      try {
-        const maxDim = Math.min(1400, Math.ceil(Math.max(window.innerWidth, window.innerHeight) * (window.devicePixelRatio || 1) * 0.8));
-        renderTo($('preview'), maxDim, true);
-        const [W, H] = outputSize();
-        status(`预览 ${$('preview').width}×${$('preview').height}，导出 ${W}×${H} · ${Math.round(performance.now() - t0)}ms`);
-      } catch (err) {
-        console.error(err);
-        status('渲染出错：' + err.message);
-      }
-      document.body.classList.remove('busy');
-    });
+    try {
+      const ps = previewSize();
+      const cv = $('preview');
+      cv.style.width = ps.cssW + 'px';
+      cv.style.height = ps.cssH + 'px';
+      const map = buildMap(ps.W, ps.H, ps.w, ps.h, true);
+      if (map !== lastMap) { renderer.setMap(map); lastMap = map; }
+      renderer.render(params, +$('cropX').value, +$('cropY').value);
+      status(`预览 ${ps.w}×${ps.h}（屏幕原生像素），导出 ${ps.W}×${ps.H} · ${Math.round(performance.now() - t0)}ms`);
+    } catch (err) {
+      console.error(err);
+      status('渲染出错：' + err.message);
+    }
   }
+  window.addEventListener('resize', () => schedule(150));
 
   function status(t) { $('status').textContent = t; }
 
   // ---------- 导出 ----------
-  function download(canvas, type, ext, quality) {
+  function download(canvas, type, ext, quality, done) {
     canvas.toBlob((blob) => {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -297,16 +310,26 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       status(`已导出 ${canvas.width}×${canvas.height}`);
+      if (done) done();
     }, type, quality);
+  }
+
+  function renderFull() {
+    const [W, H] = outputSize();
+    const c = document.createElement('canvas');
+    const r = new RainRenderer(c);
+    r.setImage(state.img);
+    r.setMap(buildMap(W, H, W, H, false));
+    r.render(params, +$('cropX').value, +$('cropY').value);
+    return { canvas: c, renderer: r };
   }
 
   function exportFull(type, ext, q) {
     status('正在生成全尺寸壁纸，请稍候…');
     setTimeout(() => {
       try {
-        const c = document.createElement('canvas');
-        renderTo(c, 0, false);
-        download(c, type, ext, q);
+        const { canvas, renderer: r } = renderFull();
+        download(canvas, type, ext, q, () => r.dispose());
       } catch (err) {
         console.error(err);
         status('导出失败：' + err.message);
@@ -315,14 +338,15 @@
   }
 
   $('exportBtn').addEventListener('click', () => exportFull('image/png', 'png'));
-  $('exportJpg').addEventListener('click', () => exportFull('image/jpeg', 'jpg', 0.93));
+  $('exportJpg').addEventListener('click', () => exportFull('image/jpeg', 'jpg', 0.95));
   $('exportMask').addEventListener('click', () => {
     status('正在生成雨滴蒙版…');
     setTimeout(() => {
-      const { w, h, map } = build(0, false);
+      const [W, H] = outputSize();
+      const M = buildMap(W, H, W, H, false);
       const c = document.createElement('canvas');
-      c.width = w; c.height = h;
-      c.getContext('2d').putImageData(new ImageData(RG.dropsToMask(map), w, h), 0, 0);
+      c.width = W; c.height = H;
+      c.getContext('2d').putImageData(new ImageData(RainDrops.mapToMask(M), W, H), 0, 0);
       download(c, 'image/png', 'mask.png');
     }, 30);
   });
@@ -331,5 +355,5 @@
   if (samples.length) loadSample(samples[0], gal.firstChild);
 
   // 测试/自动化用
-  window.__rainApp = { setMainImage, params, state, renderTo };
+  window.__rainApp = { setMainImage, params, state, renderFull };
 })();
