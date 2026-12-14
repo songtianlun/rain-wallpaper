@@ -101,13 +101,39 @@
 
   // ---------- 移动端 ----------
   const isMobile = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 900;
-  document.querySelectorAll('#tabs [data-go]').forEach((b) =>
-    b.addEventListener('click', () => {
-      $('panel').dataset.active = b.dataset.go;
-      document.querySelectorAll('#tabs [data-go]').forEach((x) => x.classList.toggle('on', x === b));
-      document.querySelector('.panel-body').scrollTop = 0;
-    })
+  // 底部工具栏 + 上滑参数面板（窄屏）
+  const narrow = matchMedia('(max-width: 760px)');
+  const panel = $('panel');
+  const sheetOpen = () => panel.classList.contains('open');
+  function setSheet(tab) {
+    const open = !!tab;
+    if (tab) panel.dataset.active = tab;
+    panel.classList.toggle('open', open);
+    document.querySelectorAll('#toolbar [data-sheet]').forEach((b) => b.classList.toggle('on', open && b.dataset.sheet === tab));
+    if (open) document.querySelector('.panel-body').scrollTop = 0;
+    fitPreview();
+  }
+  document.querySelectorAll('#toolbar [data-sheet]').forEach((b) =>
+    b.addEventListener('click', () => setSheet(sheetOpen() && panel.dataset.active === b.dataset.sheet ? null : b.dataset.sheet))
   );
+  $('diceBar').addEventListener('click', () => $('dice').click());
+  $('saveBar').addEventListener('click', () => { setSheet(null); $('exportBtn').click(); });
+
+  // 面板打开时，把效果图（仅 CSS 变换，无需重新渲染）缩放到面板上方的可见区域
+  function fitPreview() {
+    const cv = $('preview');
+    if (!narrow.matches || !sheetOpen() || !cv.offsetHeight) { cv.style.transform = ''; return; }
+    const st = $('stage'), cs = getComputedStyle(st);
+    const top = parseFloat(cs.paddingTop);
+    const sheetTop = panel.offsetTop - 8; // offsetTop 不受 transform 影响
+    const avail = Math.max(60, sheetTop - top);
+    const h = cv.offsetHeight;
+    const s = Math.min(1, avail / h);
+    const cur = cv.offsetTop + h / 2;
+    const target = top + avail / 2;
+    cv.style.transform = `translateY(${(target - cur).toFixed(1)}px) scale(${s.toFixed(4)})`;
+  }
+  narrow.addEventListener && narrow.addEventListener('change', () => setSheet(null));
 
   // 「本机屏幕」尺寸：手机上默认选中，直接生成适配本机的壁纸
   (function addScreenSize() {
@@ -153,7 +179,7 @@
     $('preview').style.display = 'block';
     document.body.classList.add('has-img');
     $('credit').innerHTML = credit || '';
-    ['exportBtn', 'exportJpg', 'exportMask'].forEach((id) => ($(id).disabled = false));
+    ['exportBtn', 'exportJpg', 'exportMask', 'saveBar'].forEach((id) => ($(id).disabled = false));
     schedule(0);
   }
 
@@ -323,6 +349,7 @@
       const map = buildMap(ps.W, ps.H, ps.w, ps.h, true);
       if (map !== lastMap) { renderer.setMap(map); lastMap = map; }
       renderer.render(params, +$('cropX').value, +$('cropY').value);
+      fitPreview();
       status(`预览 ${ps.w}×${ps.h}（屏幕原生像素），导出 ${ps.W}×${ps.H} · ${Math.round(performance.now() - t0)}ms`);
     } catch (err) {
       console.error(err);
@@ -339,10 +366,11 @@
       if (!state.img) return;
       try { cv.setPointerCapture(e.pointerId); } catch (_) {}
       cv.classList.add('dragging');
-      drag = { x: e.clientX, y: e.clientY, cx: +$('cropX').value, cy: +$('cropY').value };
+      drag = { x: e.clientX, y: e.clientY, cx: +$('cropX').value, cy: +$('cropY').value, moved: false };
     });
     cv.addEventListener('pointermove', (e) => {
       if (!drag) return;
+      if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 6) drag.moved = true;
       const [W, H] = outputSize();
       const iw = state.img.naturalWidth, ih = state.img.naturalHeight;
       const k = Math.max(W / iw, H / ih);
@@ -354,7 +382,10 @@
       scheduleFast();
     });
     const end = () => { drag = null; cv.classList.remove('dragging'); };
-    cv.addEventListener('pointerup', end);
+    cv.addEventListener('pointerup', () => {
+      if (drag && !drag.moved && sheetOpen()) setSheet(null); // 轻点效果图收起面板
+      end();
+    });
     cv.addEventListener('pointercancel', end);
   })();
 
